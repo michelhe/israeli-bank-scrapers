@@ -264,4 +264,121 @@ describe('Pepper scraper', () => {
       errorMessage: 'Invalid credentials',
     });
   });
+
+  test('scrape() preserves persistentOtpToken for initial OTP enrollment and device-resume renewal', async () => {
+    const expiredToken = makeFakeJwt(-600);
+    const renewedToken = makeFakeJwt(1800);
+
+    const userDataResp = () =>
+      jsonResponse({
+        data: {
+          userDataV2: {
+            getUserDataV2: {
+              customerAndAccounts: [
+                {
+                  customerId: '998-23025982',
+                  accounts: [
+                    {
+                      accountId: '998-330-23025962',
+                      accountNumber: '23025962',
+                      accountCategory: 'Ils',
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      });
+    const balanceResp = () =>
+      jsonResponse({
+        data: { accounts: { balance: { currentBalance: 500 } } },
+      });
+    const txnsResp = () =>
+      jsonResponse({
+        data: {
+          accounts: {
+            oshTransactionsNew: {
+              totalCount: 0,
+              transactions: [],
+              pendingTransactions: [],
+            },
+          },
+        },
+      });
+
+    jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: {
+            challenge: 'chal-enroll',
+            control_flow: [{ type: 'authentication', methods: [{ type: 'password', assertion_id: 'pwd-enroll' }] }],
+          },
+          headers: [
+            { type: 'session_id', session_id: 'sid-enroll' },
+            { type: 'device_id', device_id: 'did-enroll' },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: {
+            control_flow: [{ methods: [{ channels: [{ type: 'sms', assertion_id: 'sms-enroll' }] }] }],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ data: { token: expiredToken } }))
+      .mockResolvedValueOnce(userDataResp())
+      .mockResolvedValueOnce(balanceResp())
+      .mockResolvedValueOnce(txnsResp());
+
+    const enrollScraper = createScraper({
+      companyId: CompanyTypes.pepper,
+      startDate: new Date('2026-10-01T00:00:00Z'),
+    });
+    const enrollResult = await enrollScraper.scrape({
+      phoneNumber: '0532227944',
+      password: '654321',
+      otpCodeRetriever: () => Promise.resolve('123456'),
+    });
+
+    expect(enrollResult.success).toBe(true);
+    expect(enrollResult.persistentOtpToken).toBeDefined();
+    expect(enrollResult.accounts).toHaveLength(1);
+    expect(enrollResult.accounts?.[0].accountNumber).toBe('23025962');
+
+    jest
+      .spyOn(global, 'fetch')
+      .mockReset()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: {
+            challenge: 'chal-resume',
+            control_flow: [{ type: 'authentication', methods: [{ type: 'password', assertion_id: 'pwd-resume' }] }],
+          },
+          headers: [{ type: 'session_id', session_id: 'sid-resume' }],
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ data: { token: renewedToken } }))
+      .mockResolvedValueOnce(userDataResp())
+      .mockResolvedValueOnce(balanceResp())
+      .mockResolvedValueOnce(txnsResp());
+
+    const resumeScraper = createScraper({
+      companyId: CompanyTypes.pepper,
+      startDate: new Date('2026-10-01T00:00:00Z'),
+    });
+    const resumeResult = await resumeScraper.scrape({
+      phoneNumber: '0532227944',
+      password: '654321',
+      otpLongTermToken: enrollResult.persistentOtpToken!,
+    });
+
+    expect(resumeResult.success).toBe(true);
+    expect(resumeResult.persistentOtpToken).toBeDefined();
+    expect(resumeResult.persistentOtpToken).not.toEqual(enrollResult.persistentOtpToken);
+    expect(resumeResult.accounts).toHaveLength(1);
+    expect(resumeResult.accounts?.[0].balance).toBe(500);
+  });
 });

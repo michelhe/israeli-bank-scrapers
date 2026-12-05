@@ -194,6 +194,7 @@ export interface ScraperScrapingResult {
   futureDebits?: FutureDebit[];
   errorType?: ScraperErrorTypes;
   errorMessage?: string; // only on success=false
+  persistentOtpToken?: string;
 }
 
 export interface Scraper<TCredentials extends ScraperCredentials> {

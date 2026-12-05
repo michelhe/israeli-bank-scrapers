@@ -38,7 +38,7 @@ export class BaseScraper<TCredentials extends ScraperCredentials> implements Scr
         e instanceof TimeoutError ? createTimeoutError((e as Error).message) : createGenericError((e as Error).message);
     }
 
-    let scrapeResult;
+    let scrapeResult: ScraperScrapingResult;
     if (loginResult.success) {
       try {
         scrapeResult = await this.fetchData();
@@ -47,6 +47,12 @@ export class BaseScraper<TCredentials extends ScraperCredentials> implements Scr
           e instanceof TimeoutError
             ? createTimeoutError((e as Error).message)
             : createGenericError((e as Error).message);
+      }
+      if (loginResult.persistentOtpToken) {
+        scrapeResult = {
+          ...scrapeResult,
+          persistentOtpToken: loginResult.persistentOtpToken,
+        };
       }
     } else {
       scrapeResult = loginResult;
