@@ -1,7 +1,14 @@
 import { type CookieData, type Frame, type HTTPResponse, type Page } from 'puppeteer';
 import { ScraperProgressTypes } from '../definitions';
 import { getDebug } from '../helpers/debug';
-import { type TransactionsAccount } from '../transactions';
+import {
+  type PensionDetails,
+  type PensionInvestmentTrack,
+  type Transaction,
+  TransactionStatuses,
+  TransactionTypes,
+  type TransactionsAccount,
+} from '../transactions';
 import { BaseScraperWithBrowser } from './base-scraper-with-browser';
 import { ScraperErrorTypes, createGenericError } from './errors';
 import { type ScraperLoginResult, type ScraperScrapingResult } from './interface';
@@ -10,6 +17,12 @@ const debug = getDebug('harel');
 
 const LOGIN_URL = 'https://www.harel-group.co.il/Pages/login-Page/Login.aspx';
 const PRODUCTS_URL = 'https://www.harel-group.co.il/personal-info/my-harel/Pages/client-view.aspx';
+const PENSION_LOBBY_URL = 'https://www.harel-group.co.il/personal-info/pension/Pages/lobby-pension.aspx';
+const STUDY_FUNDS_LOBBY_URL = 'https://www.harel-group.co.il/personal-info/study-funds/Pages/lobby-study-funds.aspx';
+const PENSION_DETAIL_BASE_URL =
+  'https://www.harel-group.co.il/personal-info/pension/Pages/reports/pension-fund.aspx?FilterParams=policySubjectId|';
+const STUDY_FUND_DETAIL_BASE_URL =
+  'https://www.harel-group.co.il/personal-info/study-funds/Pages/reports/study-funds-policy-details.aspx?FilterParams=policySubjectId|';
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -54,6 +67,9 @@ export type HarelTileHit = {
   label: string;
   balance: number;
 };
+
+export type HarelXmlRow = Record<string, string>;
+export type HarelXmlTables = Record<string, HarelXmlRow[]>;
 
 type ScraperSpecificCredentials = { id: string; phoneNumber: string } & (
   | {
@@ -133,6 +149,359 @@ export function decodeHarelPersistentState(encoded: string): HarelPersistentStat
   } catch {
     return null;
   }
+}
+
+export function decodeXmlEntities(raw: string): string {
+  return (raw || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+export function parseHarelXmlRows(xml: string): HarelXmlRow[] {
+  const rows: HarelXmlRow[] = [];
+  for (const match of (xml || '').matchAll(/<Row\b([^>]*)\/>/g)) {
+    const row: HarelXmlRow = {};
+    for (const attr of match[1].matchAll(/(\w+)="([^"]*)"/g)) {
+      row[attr[1]] = decodeXmlEntities(attr[2]).trim();
+    }
+    if (Object.keys(row).length > 0) {
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+export function parseHarelNumber(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.replace(/[₪%\s,]/g, '').trim();
+  if (!cleaned) return undefined;
+  const num = Number(cleaned);
+  if (!Number.isFinite(num)) return undefined;
+  return Math.round(num * 10000) / 10000;
+}
+
+function roundMoney(value?: number): number | undefined {
+  if (value === undefined || !Number.isFinite(value)) return undefined;
+  return Math.round(value * 100) / 100;
+}
+
+export function parseHarelDate(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  // YYYY-MM-DD or YYYY-MM-DD HH:MM:SS
+  const isoMatch = trimmed.match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  }
+
+  // DD.MM.YYYY or DD/MM/YYYY (including "המידע נכון לתאריך: 01.11.2026")
+  const dmyMatch = trimmed.match(/(\d{1,2})[./](\d{1,2})[./](\d{4})/);
+  if (dmyMatch) {
+    const day = dmyMatch[1].padStart(2, '0');
+    const month = dmyMatch[2].padStart(2, '0');
+    return `${dmyMatch[3]}-${month}-${day}`;
+  }
+
+  // MM/YYYY (e.g. pension deposit TAARICH_ERECH / TAARICH_TOKEF)
+  const myMatch = trimmed.match(/^(\d{1,2})[./](\d{4})$/);
+  if (myMatch) {
+    const month = myMatch[1].padStart(2, '0');
+    return `${myMatch[2]}-${month}-01`;
+  }
+
+  return undefined;
+}
+
+function nonEmpty(val?: string): string | undefined {
+  const t = (val || '').replace(/\s+/g, ' ').trim();
+  return t.length > 0 ? t : undefined;
+}
+
+function buildDepositTransactions(accountKey: string, depositRows: HarelXmlRow[], category: string): Transaction[] {
+  const txns: Transaction[] = [];
+  for (const row of depositRows) {
+    const total = roundMoney(parseHarelNumber(row.TOTAL_HAFKADOT));
+    if (total === undefined || total === 0) continue;
+
+    const valueDate = parseHarelDate(row.TAARICH_ERECH) || parseHarelDate(row.TAARICH_TOKEF);
+    if (!valueDate) continue;
+
+    const salaryMonthRaw = nonEmpty(row.TAARICH_TOKEF);
+    const salaryMonth =
+      salaryMonthRaw && /^\d{1,2}\/\d{4}$/.test(salaryMonthRaw)
+        ? salaryMonthRaw
+        : parseHarelDate(salaryMonthRaw)?.slice(0, 7);
+    const employer = nonEmpty(row.SHEM_MAAVID_MESHALEM);
+    const empAmt = roundMoney(parseHarelNumber(row.TOTAL_HAFKADOT_OVED));
+    const erAmt = roundMoney(parseHarelNumber(row.TOTAL_HAFKADOT_MAAVID));
+    const sevAmt = roundMoney(parseHarelNumber(row.TOTAL_HAFKADOT_PITZUIM));
+
+    const memoParts: string[] = [];
+    if (salaryMonth) memoParts.push(`משכורת ${salaryMonth}`);
+    if (empAmt !== undefined && empAmt !== 0) memoParts.push(`עובד: ${empAmt} ₪`);
+    if (erAmt !== undefined && erAmt !== 0) memoParts.push(`מעסיק: ${erAmt} ₪`);
+    if (sevAmt !== undefined && sevAmt !== 0) memoParts.push(`פיצויים: ${sevAmt} ₪`);
+
+    const isoDate = `${valueDate}T00:00:00.000Z`;
+    txns.push({
+      type: TransactionTypes.Normal,
+      identifier: `harel-dep-${accountKey}-${valueDate}-${salaryMonth || 'na'}-${total}`,
+      date: isoDate,
+      processedDate: isoDate,
+      originalAmount: total,
+      originalCurrency: 'ILS',
+      chargedAmount: total,
+      chargedCurrency: 'ILS',
+      description: employer ? `הפקדה - ${employer}` : 'הפקדה',
+      memo: memoParts.length > 0 ? memoParts.join(' | ') : undefined,
+      category,
+      status: TransactionStatuses.Completed,
+    });
+  }
+  return txns;
+}
+
+function buildInvestmentTracks(
+  trackRows: HarelXmlRow[],
+  yieldRows: HarelXmlRow[],
+): PensionInvestmentTrack[] | undefined {
+  const yieldByKey = new Map<string, number>();
+  for (const yr of yieldRows) {
+    const pct = parseHarelNumber(yr.TSUA);
+    if (pct === undefined) continue;
+    const code = nonEmpty(yr.KOD_MASLUL_OTZAR) || nonEmpty(yr.KOD_MASLUL_HASKAA_OTZAR);
+    const name = nonEmpty(yr.SHEM_MASLUL) || nonEmpty(yr.TEUR_MASLUL_HASHKAA);
+    if (code) yieldByKey.set(`code:${code}`, pct);
+    if (name) yieldByKey.set(`name:${name}`, pct);
+  }
+
+  const tracks: PensionInvestmentTrack[] = [];
+  for (const row of trackRows) {
+    const name = nonEmpty(row.SHEM_MASLUL);
+    if (!name) continue;
+    const code = nonEmpty(row.KOD_MASLUL_OTZAR);
+    const balance = roundMoney(parseHarelNumber(row.ITRA));
+    const allocationPercent = parseHarelNumber(row.AHUZ_ITRA);
+    const expectedAnnualCostPercent = parseHarelNumber(
+      row.Achuz_Alut_Shnatit_Zfuya || row.Achuz_Alut_Shnatit_Zfuya_For_Report,
+    );
+    const ytdYieldPercent = (code ? yieldByKey.get(`code:${code}`) : undefined) ?? yieldByKey.get(`name:${name}`);
+
+    const track: PensionInvestmentTrack = {
+      name,
+      ...(code ? { code } : {}),
+      ...(balance !== undefined ? { balance } : {}),
+      ...(allocationPercent !== undefined ? { allocationPercent } : {}),
+      ...(ytdYieldPercent !== undefined ? { ytdYieldPercent } : {}),
+      ...(expectedAnnualCostPercent !== undefined ? { expectedAnnualCostPercent } : {}),
+    };
+    tracks.push(track);
+  }
+
+  return tracks.length > 0 ? tracks : undefined;
+}
+
+export function buildHarelPensionAccount(
+  lobbyRow: HarelXmlRow,
+  detailTables: HarelXmlTables,
+): TransactionsAccount | null {
+  const d2 = detailTables['2']?.[0] || {};
+  const d8 = detailTables['8']?.[0] || {};
+  const sugKeren = nonEmpty(d2.SUG_KEREN) || nonEmpty(lobbyRow.SUG_KEREN);
+  const fundName = nonEmpty(lobbyRow.SHEM_KEREN) || 'קרן פנסיה הראל';
+  const balance = roundMoney(parseHarelNumber(d2.ITRA_SGIRA) ?? parseHarelNumber(lobbyRow.PIDYON_TOTAL));
+  if (balance === undefined) return null;
+
+  const accountNumber = sugKeren ? `pension-${sugKeren}` : `pension:${fundName}`;
+  const investmentTracks = buildInvestmentTracks(detailTables['9'] || [], detailTables['15'] || []);
+  const txns = buildDepositTransactions(accountNumber, detailTables['5'] || [], 'הפקדה פנסיונית');
+
+  const pensionDetails: PensionDetails = {
+    ...(sugKeren ? { policyNumber: sugKeren } : {}),
+    fundName,
+    ...(nonEmpty(d2.MISPAR_BA_OTZAR || lobbyRow.MISPAR_BA_OTZAR)
+      ? { treasuryCode: nonEmpty(d2.MISPAR_BA_OTZAR || lobbyRow.MISPAR_BA_OTZAR) }
+      : {}),
+    ...(nonEmpty(d2.TEUR_STATUS_BITUACH_NOCHEHI || lobbyRow.TEUR_STATUS_BITUACH_NOCHEHI)
+      ? { status: nonEmpty(d2.TEUR_STATUS_BITUACH_NOCHEHI || lobbyRow.TEUR_STATUS_BITUACH_NOCHEHI) }
+      : {}),
+    ...(nonEmpty(d2.TEUR_STATUS_SACHIR_ATZMAI || lobbyRow.TEUR_STATUS_SACHIR_ATZMAI)
+      ? { employmentStatus: nonEmpty(d2.TEUR_STATUS_SACHIR_ATZMAI || lobbyRow.TEUR_STATUS_SACHIR_ATZMAI) }
+      : {}),
+    ...(nonEmpty(d2.SHEM_MIFAL || lobbyRow.SHEM_MIFAL)
+      ? { employerName: nonEmpty(d2.SHEM_MIFAL || lobbyRow.SHEM_MIFAL) }
+      : {}),
+    ...(parseHarelDate(d2.TAARICH_HITZTARFUT_LE_TSUA)
+      ? { openingDate: parseHarelDate(d2.TAARICH_HITZTARFUT_LE_TSUA) }
+      : {}),
+    ...(parseHarelDate(d8.Nahonut_Date) ? { asOfDate: parseHarelDate(d8.Nahonut_Date) } : {}),
+    ...(parseHarelNumber(d2.AHUZ_DMEI_NIHUL_HAFKADOT) !== undefined
+      ? { managementFeeDepositPercent: parseHarelNumber(d2.AHUZ_DMEI_NIHUL_HAFKADOT) }
+      : {}),
+    ...(parseHarelNumber(d2.AHUZ_DMEI_NIHUL_ITRA) !== undefined
+      ? { managementFeeAccumulationPercent: parseHarelNumber(d2.AHUZ_DMEI_NIHUL_ITRA) }
+      : {}),
+    ...(parseHarelNumber(lobbyRow.TSUA_ISHIT) !== undefined
+      ? { personalYieldPercent: parseHarelNumber(lobbyRow.TSUA_ISHIT) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.ITRA_LETHILAT_SHANA)) !== undefined
+      ? { ytdStartBalance: roundMoney(parseHarelNumber(d2.ITRA_LETHILAT_SHANA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.SAX_HAFKADOT_SHANA)) !== undefined
+      ? { ytdDeposits: roundMoney(parseHarelNumber(d2.SAX_HAFKADOT_SHANA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.SAX_REVAHIM_SHANA ?? lobbyRow.SAX_REVAHIM_SHANA)) !== undefined
+      ? { ytdProfit: roundMoney(parseHarelNumber(d2.SAX_REVAHIM_SHANA ?? lobbyRow.SAX_REVAHIM_SHANA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.SAX_DMEI_NIHUL_SHANA)) !== undefined
+      ? { ytdManagementFees: roundMoney(parseHarelNumber(d2.SAX_DMEI_NIHUL_SHANA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.ALUT_KISUI_BITUHI_SHANA)) !== undefined
+      ? { ytdInsuranceCost: roundMoney(parseHarelNumber(d2.ALUT_KISUI_BITUHI_SHANA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.ITRA_SGIRA_SHANA_OVED)) !== undefined
+      ? { employeeBalance: roundMoney(parseHarelNumber(d2.ITRA_SGIRA_SHANA_OVED)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.ITRA_SGIRA_SHANA_MAAVID)) !== undefined
+      ? { employerBalance: roundMoney(parseHarelNumber(d2.ITRA_SGIRA_SHANA_MAAVID)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.ITRA_SGIRA_SHANA_PITZUIM)) !== undefined
+      ? { severanceBalance: roundMoney(parseHarelNumber(d2.ITRA_SGIRA_SHANA_PITZUIM)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.OMDAN_PENSIA_ZIKNA ?? lobbyRow.OMDAN_PENSIA_ZIKNA)) !== undefined
+      ? { projectedMonthlyPension: roundMoney(parseHarelNumber(d2.OMDAN_PENSIA_ZIKNA ?? lobbyRow.OMDAN_PENSIA_ZIKNA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.PENSIA_NECHUT ?? lobbyRow.PENSIA_NECHUT)) !== undefined
+      ? { disabilityPension: roundMoney(parseHarelNumber(d2.PENSIA_NECHUT ?? lobbyRow.PENSIA_NECHUT)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.PENSIA_SHEERIM_ALMANA ?? lobbyRow.PENSIA_SHEERIM_ALMANA)) !== undefined
+      ? {
+          survivorSpousePension: roundMoney(
+            parseHarelNumber(d2.PENSIA_SHEERIM_ALMANA ?? lobbyRow.PENSIA_SHEERIM_ALMANA),
+          ),
+        }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d2.PENSIA_SHEERIM_ITOM ?? lobbyRow.PENSIA_SHEERIM_ITOM)) !== undefined
+      ? { survivorChildPension: roundMoney(parseHarelNumber(d2.PENSIA_SHEERIM_ITOM ?? lobbyRow.PENSIA_SHEERIM_ITOM)) }
+      : {}),
+    ...(parseHarelNumber(d2.GIL_PRISHA) !== undefined
+      ? { retirementAge: Math.round(parseHarelNumber(d2.GIL_PRISHA)!) }
+      : {}),
+    ...(nonEmpty(d2.TEUR_MASLUL_BITUACH_NOCHEHI) ? { insuranceTrack: nonEmpty(d2.TEUR_MASLUL_BITUACH_NOCHEHI) } : {}),
+    ...(investmentTracks ? { investmentTracks } : {}),
+  };
+
+  return {
+    accountNumber,
+    label: fundName,
+    productType: 'pension',
+    balance,
+    currency: 'ILS',
+    pensionDetails,
+    txns,
+  };
+}
+
+export function buildHarelStudyFundAccount(
+  lobbyRow: HarelXmlRow,
+  detailTables: HarelXmlTables,
+  disambiguateWithEmployer: boolean,
+): TransactionsAccount | null {
+  const d2 = detailTables['2']?.[0] || lobbyRow;
+  const d3 = detailTables['3']?.[0] || {};
+  const d10 = detailTables['10']?.[0] || {};
+  const d11 = detailTables['11']?.[0] || {};
+
+  const heshbon = nonEmpty(d2.Mispar_heshbon || lobbyRow.Mispar_heshbon);
+  const fundName =
+    nonEmpty(d2.SHEM_KUPAT_HISACHON || lobbyRow.SHEM_KUPAT_HISACHON) ||
+    nonEmpty(d2.SHEM_KEREN || lobbyRow.SHEM_KEREN) ||
+    'קרן השתלמות הראל';
+  const employerName = nonEmpty(d2.SHEM_MIFAL || lobbyRow.SHEM_MIFAL);
+  const balance = roundMoney(
+    parseHarelNumber(d10.ITRA_SGIRA) ?? parseHarelNumber(d2.ITRA_SGIRA) ?? parseHarelNumber(lobbyRow.ITRA_SGIRA),
+  );
+  if (balance === undefined) return null;
+
+  const accountNumber = heshbon || `study:${fundName}`;
+  const label = disambiguateWithEmployer && employerName ? `${fundName} (${employerName})` : fundName;
+  const productType =
+    classifyPensionProduct(fundName) === 'savings' ? 'keren_hishtalmut' : classifyPensionProduct(fundName);
+  const investmentTracks = buildInvestmentTracks(detailTables['5'] || [], detailTables['13'] || []);
+  const txns = buildDepositTransactions(accountNumber, detailTables['4'] || [], 'הפקדה לקרן השתלמות');
+
+  const pensionDetails: PensionDetails = {
+    ...(heshbon ? { policyNumber: heshbon } : {}),
+    fundName,
+    ...(nonEmpty(d2.Kod_Kupa_Otzar || d2.kod_Kupa_Otzar || lobbyRow.Kod_Kupa_Otzar)
+      ? { treasuryCode: nonEmpty(d2.Kod_Kupa_Otzar || d2.kod_Kupa_Otzar || lobbyRow.Kod_Kupa_Otzar) }
+      : {}),
+    ...(nonEmpty(d2.TEUR_STATUS_BITUACH_mekutzar || lobbyRow.TEUR_STATUS_BITUACH_mekutzar)
+      ? { status: nonEmpty(d2.TEUR_STATUS_BITUACH_mekutzar || lobbyRow.TEUR_STATUS_BITUACH_mekutzar) }
+      : {}),
+    ...(nonEmpty(d2.TEUR_STATUS_SACHIR_ATZMAI || lobbyRow.TEUR_STATUS_SACHIR_ATZMAI)
+      ? { employmentStatus: nonEmpty(d2.TEUR_STATUS_SACHIR_ATZMAI || lobbyRow.TEUR_STATUS_SACHIR_ATZMAI) }
+      : {}),
+    ...(employerName ? { employerName } : {}),
+    ...(parseHarelDate(d2.Taarich_pticha || lobbyRow.Taarich_pticha)
+      ? { openingDate: parseHarelDate(d2.Taarich_pticha || lobbyRow.Taarich_pticha) }
+      : {}),
+    ...(parseHarelDate(d3.TAARICH_NEZILUT) ? { liquidityDate: parseHarelDate(d3.TAARICH_NEZILUT) } : {}),
+    ...(nonEmpty(d3.TEUR_MAAMAD_NEZILUT) ? { liquidityStatus: nonEmpty(d3.TEUR_MAAMAD_NEZILUT) } : {}),
+    ...(parseHarelDate(d11.Nahonut_Date) ? { asOfDate: parseHarelDate(d11.Nahonut_Date) } : {}),
+    ...(parseHarelNumber(d2.AHUZ_DMEI_NIHUL_HAFKADOT ?? lobbyRow.AHUZ_DMEI_NIHUL_HAFKADOT) !== undefined
+      ? {
+          managementFeeDepositPercent: parseHarelNumber(
+            d2.AHUZ_DMEI_NIHUL_HAFKADOT ?? lobbyRow.AHUZ_DMEI_NIHUL_HAFKADOT,
+          ),
+        }
+      : {}),
+    ...(parseHarelNumber(d2.AHUZ_DMEI_NIHUL_ITRA ?? lobbyRow.AHUZ_DMEI_NIHUL_ITRA) !== undefined
+      ? { managementFeeAccumulationPercent: parseHarelNumber(d2.AHUZ_DMEI_NIHUL_ITRA ?? lobbyRow.AHUZ_DMEI_NIHUL_ITRA) }
+      : {}),
+    ...(parseHarelNumber(d2.TSUA_ISHIT ?? lobbyRow.TSUA_ISHIT) !== undefined
+      ? { personalYieldPercent: parseHarelNumber(d2.TSUA_ISHIT ?? lobbyRow.TSUA_ISHIT) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d10.ITRA_LETHILAT_SHANA)) !== undefined
+      ? { ytdStartBalance: roundMoney(parseHarelNumber(d10.ITRA_LETHILAT_SHANA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d10.SAX_HAFKADOT_SHANA)) !== undefined
+      ? { ytdDeposits: roundMoney(parseHarelNumber(d10.SAX_HAFKADOT_SHANA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d10.SAX_REVAHIM_SHANA)) !== undefined
+      ? { ytdProfit: roundMoney(parseHarelNumber(d10.SAX_REVAHIM_SHANA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d10.SAX_DMEI_NIHUL_SHANA)) !== undefined
+      ? { ytdManagementFees: roundMoney(parseHarelNumber(d10.SAX_DMEI_NIHUL_SHANA)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d10.ITRA_SGIRA_SHANA_OVED ?? d2.ITRA_SGIRA_SHANA_OVED)) !== undefined
+      ? { employeeBalance: roundMoney(parseHarelNumber(d10.ITRA_SGIRA_SHANA_OVED ?? d2.ITRA_SGIRA_SHANA_OVED)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d10.ITRA_SGIRA_SHANA_MAAVID ?? d2.ITRA_SGIRA_SHANA_MAAVID)) !== undefined
+      ? { employerBalance: roundMoney(parseHarelNumber(d10.ITRA_SGIRA_SHANA_MAAVID ?? d2.ITRA_SGIRA_SHANA_MAAVID)) }
+      : {}),
+    ...(roundMoney(parseHarelNumber(d10.ITRA_SGIRA_SHANA_PITZUIM ?? d2.ITRA_SGIRA_SHANA_PITZUIM)) !== undefined
+      ? { severanceBalance: roundMoney(parseHarelNumber(d10.ITRA_SGIRA_SHANA_PITZUIM ?? d2.ITRA_SGIRA_SHANA_PITZUIM)) }
+      : {}),
+    ...(investmentTracks ? { investmentTracks } : {}),
+  };
+
+  return {
+    accountNumber,
+    label,
+    productType,
+    balance,
+    currency: 'ILS',
+    pensionDetails,
+    txns,
+  };
 }
 
 export function dedupHarelTiles(hits: HarelTileHit[]): TransactionsAccount[] {
@@ -416,12 +785,181 @@ export default class HarelScraper extends BaseScraperWithBrowser<ScraperSpecific
     return this.options.viewportSize ?? { width: 1280, height: 900 };
   }
 
-  private async prepareStealthPage(): Promise<void> {
-    await this.page.setUserAgent(USER_AGENT);
-    await this.page.setExtraHTTPHeaders({ 'Accept-Language': 'he-IL,he;q=0.9,en;q=0.8' });
-    await this.page.evaluateOnNewDocument(() => {
+  private async configureStealthPage(targetPage: Page): Promise<void> {
+    await targetPage.setUserAgent(USER_AGENT);
+    await targetPage.setExtraHTTPHeaders({ 'Accept-Language': 'he-IL,he;q=0.9,en;q=0.8' });
+    await targetPage.evaluateOnNewDocument(() => {
       Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     });
+  }
+
+  private async prepareStealthPage(): Promise<void> {
+    await this.configureStealthPage(this.page);
+  }
+
+  private async loadExecSqlTables(
+    targetPage: Page,
+    url: string,
+    expectedDs: string[],
+    timeoutMs: number,
+  ): Promise<{ redirectedToLogin: boolean; tables: HarelXmlTables }> {
+    const tables: HarelXmlTables = {};
+    let totalReceived = 0;
+    let lastArrival = Date.now();
+    const pendingParses: Array<Promise<void>> = [];
+
+    const onResponse = (res: HTTPResponse): void => {
+      const resUrl = res.url();
+      if (!resUrl.includes('HTTP_Proxy_Script.aspx') || !resUrl.includes('Action=ExecSQL')) {
+        return;
+      }
+      const post = res.request().postData() || '';
+      const dMatch = post.match(/\bD="(\d+)"/);
+      if (!dMatch) return;
+      const dKey = dMatch[1];
+
+      const p = res
+        .text()
+        .then(txt => {
+          tables[dKey] = parseHarelXmlRows(txt);
+          totalReceived += 1;
+          lastArrival = Date.now();
+        })
+        .catch(() => {
+          // Ignore aborted/empty responses.
+        });
+      pendingParses.push(p);
+    };
+
+    targetPage.on('response', onResponse);
+    try {
+      await targetPage.goto(url, { waitUntil: 'domcontentloaded', timeout: 35_000 }).catch(() => {});
+      if (/login/i.test(targetPage.url())) {
+        return { redirectedToLogin: true, tables: {} };
+      }
+
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (/login/i.test(targetPage.url())) {
+          return { redirectedToLogin: true, tables: {} };
+        }
+        const allExpectedPresent = expectedDs.every(k => Object.prototype.hasOwnProperty.call(tables, k));
+        const quietMs = Date.now() - lastArrival;
+        if (allExpectedPresent && quietMs >= 1000) {
+          break;
+        }
+        if (totalReceived > 0 && quietMs >= 3500) {
+          break;
+        }
+        await delay(200);
+      }
+      await Promise.allSettled(pendingParses);
+      return { redirectedToLogin: false, tables };
+    } finally {
+      targetPage.off('response', onResponse);
+    }
+  }
+
+  private async readDetailedAccounts(): Promise<{ redirectedToLogin: boolean; accounts: TransactionsAccount[] }> {
+    // 1. Load Pension Lobby (D=1) and Study Funds / Gemel Lobby (D=2) to discover all policies.
+    const pensionLobby = await this.loadExecSqlTables(this.page, PENSION_LOBBY_URL, ['1'], 18_000);
+    if (pensionLobby.redirectedToLogin) {
+      return { redirectedToLogin: true, accounts: [] };
+    }
+    const pensionRows = pensionLobby.tables['1'] || [];
+
+    const studyLobby = await this.loadExecSqlTables(this.page, STUDY_FUNDS_LOBBY_URL, ['2'], 18_000);
+    if (studyLobby.redirectedToLogin) {
+      return { redirectedToLogin: true, accounts: [] };
+    }
+    const studyRows = studyLobby.tables['2'] || [];
+
+    if (pensionRows.length === 0 && studyRows.length === 0) {
+      return { redirectedToLogin: false, accounts: [] };
+    }
+
+    debug(`Discovered ${pensionRows.length} Harel pension fund(s) and ${studyRows.length} study/gemel fund(s)`);
+
+    // Detect duplicate study-fund names so we append employer names only when needed for clarity.
+    const studyNameCounts = new Map<string, number>();
+    for (const row of studyRows) {
+      const name = nonEmpty(row.SHEM_KUPAT_HISACHON) || nonEmpty(row.SHEM_KEREN) || '';
+      studyNameCounts.set(name, (studyNameCounts.get(name) || 0) + 1);
+    }
+
+    type DetailJob =
+      | { kind: 'pension'; row: HarelXmlRow; url: string; expectedDs: string[] }
+      | { kind: 'study'; row: HarelXmlRow; url: string; expectedDs: string[]; disambiguate: boolean };
+
+    const jobs: DetailJob[] = [];
+    for (const row of pensionRows) {
+      const sugKeren = nonEmpty(row.SUG_KEREN);
+      jobs.push({
+        kind: 'pension',
+        row,
+        url: sugKeren ? `${PENSION_DETAIL_BASE_URL}${encodeURIComponent(sugKeren)}` : '',
+        expectedDs: ['2', '5', '9', '15'],
+      });
+    }
+    for (const row of studyRows) {
+      const heshbon = nonEmpty(row.Mispar_heshbon);
+      const name = nonEmpty(row.SHEM_KUPAT_HISACHON) || nonEmpty(row.SHEM_KEREN) || '';
+      jobs.push({
+        kind: 'study',
+        row,
+        url: heshbon ? `${STUDY_FUND_DETAIL_BASE_URL}${encodeURIComponent(heshbon)}` : '',
+        expectedDs: ['2', '3', '4', '5', '10', '13'],
+        disambiguate: (studyNameCounts.get(name) || 0) > 1,
+      });
+    }
+
+    // 2. Fetch per-policy details using up to 2 tabs in parallel for speed.
+    const results: Array<TransactionsAccount | null> = new Array(jobs.length).fill(null);
+    let auxPage: Page | null = null;
+    try {
+      const workers: Page[] = [this.page];
+      if (jobs.length >= 2) {
+        auxPage = await this.page.browser().newPage();
+        await auxPage.setViewport(this.getViewPort());
+        await this.configureStealthPage(auxPage);
+        workers.push(auxPage);
+      }
+
+      let cursor = 0;
+      const runWorker = async (workerPage: Page): Promise<void> => {
+        while (cursor < jobs.length) {
+          const idx = cursor;
+          cursor += 1;
+          const job = jobs[idx];
+          let detailTables: HarelXmlTables = {};
+          if (job.url) {
+            try {
+              const res = await this.loadExecSqlTables(workerPage, job.url, job.expectedDs, 12_000);
+              if (!res.redirectedToLogin) {
+                detailTables = res.tables;
+              }
+            } catch (err) {
+              debug(`Failed to load Harel detail page #${idx}: ${(err as Error).message}`);
+            }
+          }
+
+          if (job.kind === 'pension') {
+            results[idx] = buildHarelPensionAccount(job.row, detailTables);
+          } else {
+            results[idx] = buildHarelStudyFundAccount(job.row, detailTables, job.disambiguate);
+          }
+        }
+      };
+
+      await Promise.all(workers.map(w => runWorker(w)));
+    } finally {
+      if (auxPage) {
+        await auxPage.close().catch(() => {});
+      }
+    }
+
+    const accounts = results.filter((a): a is TransactionsAccount => a !== null);
+    return { redirectedToLogin: false, accounts };
   }
 
   private async capturePersistentState(): Promise<string | undefined> {
@@ -653,19 +1191,29 @@ export default class HarelScraper extends BaseScraperWithBrowser<ScraperSpecific
     debug('Attempting to resume saved Harel browser session');
     await this.restoreCookies(saved.cookies);
 
-    try {
-      await this.page.goto(PRODUCTS_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-    } catch (e) {
-      debug(`Saved session navigation failed: ${(e as Error).message}`);
-      return null;
-    }
-
-    if (/login/i.test(this.page.url())) {
+    const detailed = await this.readDetailedAccounts();
+    if (detailed.redirectedToLogin) {
       debug('Saved Harel session redirected to Login.aspx');
       return null;
     }
 
-    const accounts = await this.readClientViewAccounts(35_000);
+    let accounts = detailed.accounts;
+    if (accounts.length === 0) {
+      try {
+        await this.page.goto(PRODUCTS_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      } catch (e) {
+        debug(`Saved session client-view navigation failed: ${(e as Error).message}`);
+        return null;
+      }
+
+      if (/login/i.test(this.page.url())) {
+        debug('Saved Harel session redirected to Login.aspx');
+        return null;
+      }
+
+      accounts = await this.readClientViewAccounts(35_000);
+    }
+
     if (accounts.length === 0) {
       debug('Saved Harel session did not render products; treating session as expired');
       return null;
@@ -864,15 +1412,11 @@ export default class HarelScraper extends BaseScraperWithBrowser<ScraperSpecific
         };
       }
 
-      // Let FedAuth / post-login redirect finish settling before opening client-view.
+      // Let FedAuth / post-login redirect finish settling before reading policy lobbies.
       await delay(2500);
-      if (!/client-view\.aspx/i.test(this.page.url())) {
-        debug('Navigating to Harel client-view products page');
-        await this.page.goto(PRODUCTS_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
-        await delay(3000);
-      }
 
-      if (/login/i.test(this.page.url())) {
+      const detailed = await this.readDetailedAccounts();
+      if (detailed.redirectedToLogin) {
         this.emitProgress(ScraperProgressTypes.LoginFailed);
         return {
           success: false,
@@ -881,7 +1425,26 @@ export default class HarelScraper extends BaseScraperWithBrowser<ScraperSpecific
         };
       }
 
-      const accounts = await this.readClientViewAccounts(65_000);
+      let accounts = detailed.accounts;
+      if (accounts.length === 0) {
+        if (!/client-view\.aspx/i.test(this.page.url())) {
+          debug('Navigating to Harel client-view products page as fallback');
+          await this.page.goto(PRODUCTS_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+          await delay(3000);
+        }
+
+        if (/login/i.test(this.page.url())) {
+          this.emitProgress(ScraperProgressTypes.LoginFailed);
+          return {
+            success: false,
+            errorType: ScraperErrorTypes.InvalidPassword,
+            errorMessage: 'Harel did not complete sign-in after SMS verification',
+          };
+        }
+
+        accounts = await this.readClientViewAccounts(50_000);
+      }
+
       if (accounts.length === 0) {
         await this.logEmptyProductsDiagnostics(apiTrace);
         this.emitProgress(ScraperProgressTypes.LoginFailed);

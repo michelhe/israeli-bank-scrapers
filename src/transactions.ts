@@ -23,6 +23,46 @@ export interface PortfolioHolding {
   isForeign?: boolean;
 }
 
+export interface PensionInvestmentTrack {
+  code?: string;
+  name: string;
+  balance?: number;
+  allocationPercent?: number;
+  ytdYieldPercent?: number;
+  expectedAnnualCostPercent?: number;
+}
+
+export interface PensionDetails {
+  policyNumber?: string;
+  fundName?: string;
+  treasuryCode?: string;
+  status?: string;
+  employmentStatus?: string;
+  employerName?: string;
+  openingDate?: string;
+  liquidityDate?: string;
+  liquidityStatus?: string;
+  asOfDate?: string;
+  managementFeeDepositPercent?: number;
+  managementFeeAccumulationPercent?: number;
+  personalYieldPercent?: number;
+  ytdStartBalance?: number;
+  ytdDeposits?: number;
+  ytdProfit?: number;
+  ytdManagementFees?: number;
+  ytdInsuranceCost?: number;
+  employeeBalance?: number;
+  employerBalance?: number;
+  severanceBalance?: number;
+  projectedMonthlyPension?: number;
+  disabilityPension?: number;
+  survivorSpousePension?: number;
+  survivorChildPension?: number;
+  retirementAge?: number;
+  insuranceTrack?: string;
+  investmentTracks?: PensionInvestmentTrack[];
+}
+
 export interface TransactionsAccount {
   accountNumber: string;
   label?: string;
@@ -32,6 +72,7 @@ export interface TransactionsAccount {
   cashBalance?: number;
   cashByCurrency?: CashCurrencyBalance[];
   holdings?: PortfolioHolding[];
+  pensionDetails?: PensionDetails;
   cardFrame?: number;
   cardType?: CardType;
   currency?: string;
