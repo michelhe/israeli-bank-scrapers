@@ -1,7 +1,35 @@
+export interface CashCurrencyBalance {
+  currency: string;
+  amount: number;
+}
+
+export interface PortfolioHolding {
+  securityId: string;
+  symbol?: string;
+  name: string;
+  hebrewName?: string;
+  quantity: number;
+  price?: number;
+  averagePrice?: number;
+  marketValue?: number;
+  marketValueIls?: number;
+  profitLoss?: number;
+  profitLossIls?: number;
+  profitLossPercent?: number;
+  weightPercent?: number;
+  currency?: string;
+  exchange?: string;
+  assetType?: string;
+  isForeign?: boolean;
+}
+
 export interface TransactionsAccount {
   accountNumber: string;
   balance?: number;
   balanceDate?: string;
+  cashBalance?: number;
+  cashByCurrency?: CashCurrencyBalance[];
+  holdings?: PortfolioHolding[];
   cardFrame?: number;
   cardType?: CardType;
   currency?: string;

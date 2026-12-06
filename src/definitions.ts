@@ -22,6 +22,7 @@ export enum CompanyTypes {
   oneZero = 'oneZero',
   pagi = 'pagi',
   pepper = 'pepper',
+  extradePro = 'extradePro',
 }
 
 export const SCRAPERS = {
@@ -100,6 +101,10 @@ export const SCRAPERS = {
   [CompanyTypes.pepper]: {
     name: 'Pepper',
     loginFields: ['phoneNumber', PASSWORD_FIELD, 'otpCodeRetriever', 'otpLongTermToken'],
+  },
+  [CompanyTypes.extradePro]: {
+    name: 'eXtrade Pro',
+    loginFields: ['username', PASSWORD_FIELD],
   },
 };
 
