@@ -25,6 +25,8 @@ export interface PortfolioHolding {
 
 export interface TransactionsAccount {
   accountNumber: string;
+  label?: string;
+  productType?: string;
   balance?: number;
   balanceDate?: string;
   cashBalance?: number;

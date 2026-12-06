@@ -23,6 +23,7 @@ export enum CompanyTypes {
   pagi = 'pagi',
   pepper = 'pepper',
   extradePro = 'extradePro',
+  harel = 'harel',
 }
 
 export const SCRAPERS = {
@@ -105,6 +106,10 @@ export const SCRAPERS = {
   [CompanyTypes.extradePro]: {
     name: 'eXtrade Pro',
     loginFields: ['username', PASSWORD_FIELD],
+  },
+  [CompanyTypes.harel]: {
+    name: 'Harel',
+    loginFields: ['id', 'phoneNumber', 'otpCodeRetriever', 'otpLongTermToken'],
   },
 };
 

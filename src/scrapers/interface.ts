@@ -28,6 +28,14 @@ export type ScraperCredentials =
       | {
           otpLongTermToken: string;
         }
+    ))
+  | ({ id: string; phoneNumber: string } & (
+      | {
+          otpCodeRetriever: () => Promise<string>;
+        }
+      | {
+          otpLongTermToken: string;
+        }
     ));
 
 export type OptInFeatures =

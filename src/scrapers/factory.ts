@@ -7,6 +7,7 @@ import BeyahadBishvilhaScraper from './beyahad-bishvilha';
 import DiscountScraper from './discount';
 import ExtradeProScraper from './extrade-pro';
 import HapoalimScraper from './hapoalim';
+import HarelScraper from './harel';
 import { type Scraper, type ScraperCredentials, type ScraperOptions } from './interface';
 import IsracardScraper from './isracard';
 import LeumiScraper from './leumi/leumi';
@@ -64,6 +65,8 @@ export default function createScraper(options: ScraperOptions): Scraper<ScraperC
       return new PepperScraper(options);
     case CompanyTypes.extradePro:
       return new ExtradeProScraper(options);
+    case CompanyTypes.harel:
+      return new HarelScraper(options);
     default:
       return assertNever(options.companyId, `unknown company id ${options.companyId}`);
   }
