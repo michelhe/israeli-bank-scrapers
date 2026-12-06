@@ -1,4 +1,4 @@
-import { type CookieData, type Frame, type Page } from 'puppeteer';
+import { type CookieData, type Frame, type HTTPResponse, type Page } from 'puppeteer';
 import { ScraperProgressTypes } from '../definitions';
 import { getDebug } from '../helpers/debug';
 import { type TransactionsAccount } from '../transactions';
@@ -230,37 +230,167 @@ async function clickByText(page: Page, labels: string[]): Promise<boolean> {
   }
 }
 
+export function extractAmountFromHarelTileText(text: string, minBareAmount = 1000): number | null {
+  const withoutDates = (text || '').replace(/\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b/g, ' ');
+
+  // 1. Prefer numbers explicitly anchored to the shekel symbol (₪) so policy/account IDs never win.
+  const shekelAmounts: number[] = [];
+  const shekelRe = /(?:₪\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*₪)/g;
+  for (const match of withoutDates.matchAll(shekelRe)) {
+    const raw = (match[1] || match[2] || '').replace(/,/g, '');
+    const value = parseFloat(raw);
+    if (Number.isFinite(value) && value >= 1) {
+      shekelAmounts.push(value);
+    }
+  }
+  if (shekelAmounts.length > 0) {
+    return Math.max(...shekelAmounts);
+  }
+
+  // 2. Fallback: comma-formatted or decimal currency figures, skipping bare 7+ digit policy IDs.
+  let largest = 0;
+  for (const match of withoutDates.match(/\b\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?\b|\b\d{4,6}(?:\.\d{1,2})\b/g) || []) {
+    const value = parseFloat(match.replace(/,/g, ''));
+    if (Number.isFinite(value) && value >= minBareAmount && value > largest) {
+      largest = value;
+    }
+  }
+  return largest >= minBareAmount ? largest : null;
+}
+
+function sanitizeUrlForLog(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return rawUrl.split('?')[0].slice(0, 120);
+  }
+}
+
+async function dismissModalsInFrame(frame: Frame): Promise<boolean> {
+  try {
+    return await frame.evaluate(labels => {
+      const norm = (s: string) => (s || '').replace(/\s+/g, ' ').trim();
+      const off = (n: Element) =>
+        Boolean((n as HTMLButtonElement).disabled) || n.getAttribute('aria-disabled') === 'true';
+
+      const modalRoots = Array.from(
+        document.querySelectorAll(
+          '[role="dialog"], [role="alertdialog"], dialog, [class*="modal" i], [class*="popup" i], [class*="cookie" i], [class*="consent" i], [class*="banner" i], [class*="privacy" i]',
+        ),
+      ).filter(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+
+      for (const root of modalRoots) {
+        const controls = Array.from(
+          root.querySelectorAll('button, input[type=submit], input[type=button], [role=button]'),
+        );
+        for (const label of labels) {
+          const hit = controls.find(n => {
+            const el = n as HTMLElement & { value?: string };
+            const t = norm(el.innerText || el.value || n.getAttribute('aria-label') || '');
+            return !off(n) && t === label;
+          });
+          if (hit) {
+            (hit as HTMLElement).click();
+            return true;
+          }
+        }
+      }
+
+      // Also handle cookie/privacy dismiss buttons outside a semantic dialog, using exact label match on <button> only (never <a> nav links).
+      const safeGlobalLabels = ['הבנתי, תודה', 'הבנתי', 'קיבלתי', 'סגירה', 'סגור'];
+      const buttons = Array.from(document.querySelectorAll('button, [role=button]'));
+      for (const label of safeGlobalLabels) {
+        const hit = buttons.find(n => {
+          const el = n as HTMLElement;
+          const t = norm(el.innerText || n.getAttribute('aria-label') || '');
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && !off(n) && t === label;
+        });
+        if (hit) {
+          (hit as HTMLElement).click();
+          return true;
+        }
+      }
+
+      return false;
+    }, DISMISS_MODAL_LABELS);
+  } catch {
+    return false;
+  }
+}
+
 async function extractTilesFromFrame(frame: Frame): Promise<HarelTileHit[]> {
   const tryRead = async (requireKeyword: boolean): Promise<HarelTileHit[]> => {
     try {
       return await frame.evaluate(
         (keywords, mustMatchKeyword) => {
           const results: Array<{ label: string; balance: number }> = [];
-          const blocks = Array.from(document.querySelectorAll('div, section, li, article'));
+          const selector = 'div, section, li, article, tr, a, [role="listitem"], [role="button"]';
+
+          const collectBlocks = (root: Document | ShadowRoot): Element[] => {
+            const found: Element[] = Array.from(root.querySelectorAll(selector));
+            const all = root.querySelectorAll('*');
+            for (const el of Array.from(all)) {
+              if (el.shadowRoot) {
+                found.push(...collectBlocks(el.shadowRoot));
+              }
+            }
+            return found;
+          };
+
+          const parseAmount = (text: string, minBare: number): number | null => {
+            const withoutDates = text.replace(/\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b/g, ' ');
+            const shekelAmounts: number[] = [];
+            const shekelRe = /(?:₪\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*₪)/g;
+            let m: RegExpExecArray | null = shekelRe.exec(withoutDates);
+            while (m !== null) {
+              const raw = (m[1] || m[2] || '').replace(/,/g, '');
+              const val = parseFloat(raw);
+              if (Number.isFinite(val) && val >= 1) {
+                shekelAmounts.push(val);
+              }
+              m = shekelRe.exec(withoutDates);
+            }
+            if (shekelAmounts.length > 0) {
+              return Math.max(...shekelAmounts);
+            }
+            let largest = 0;
+            const bareMatches =
+              withoutDates.match(/\b\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?\b|\b\d{4,6}(?:\.\d{1,2})\b/g) || [];
+            for (const bm of bareMatches) {
+              const val = parseFloat(bm.replace(/,/g, ''));
+              if (Number.isFinite(val) && val >= minBare && val > largest) {
+                largest = val;
+              }
+            }
+            return largest >= minBare ? largest : null;
+          };
+
+          const blocks = collectBlocks(document);
           for (const block of blocks) {
             const text = ((block as HTMLElement).innerText || '').replace(/\s+/g, ' ').trim();
-            if (!text || text.length > 220) continue;
+            if (!text || text.length > 350) continue;
             if (mustMatchKeyword) {
               if (!keywords.some(k => text.includes(k))) continue;
             } else if (!text.includes('₪')) {
               continue;
             }
 
-            let largest = 0;
-            for (const match of text.match(/[\d][\d.,]{3,}/g) || []) {
-              const value = parseFloat(match.replace(/[^\d.,]/g, '').replace(/,/g, ''));
-              if (Number.isFinite(value) && value > largest) {
-                largest = value;
-              }
-            }
-            if (largest < 1000) continue;
+            const amount = parseAmount(text, mustMatchKeyword ? 10 : 1000);
+            if (amount === null) continue;
 
             const label = text
-              .replace(/[\d][\d.,]*\s*₪?|₪/g, '')
+              .replace(/\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b/g, ' ')
+              .replace(/(?:₪\s*[\d,]+(?:\.\d{1,2})?|[\d,]+(?:\.\d{1,2})?\s*₪)/g, ' ')
+              .replace(/[\d][\d.,]*\s*₪?|₪/g, ' ')
               .replace(/\s+/g, ' ')
               .trim()
               .slice(0, 60);
-            results.push({ label: label || 'חיסכון', balance: largest });
+            results.push({ label: label || 'חיסכון', balance: amount });
           }
           return results;
         },
@@ -333,18 +463,32 @@ export default class HarelScraper extends BaseScraperWithBrowser<ScraperSpecific
         return [];
       }
 
-      await clickByText(this.page, DISMISS_MODAL_LABELS);
+      const frames = this.page.frames();
+      const mainFrame = this.page.mainFrame();
+      const childFrames = frames.filter(f => f !== mainFrame);
 
-      const frame = this.page.frames().find(f => /client-view|digital\.harel/.test(f.url()));
-      if (frame) {
+      // Dismiss privacy/cookie modals safely in main frame and child frames without clicking nav links.
+      await dismissModalsInFrame(mainFrame);
+      for (const child of childFrames) {
+        await dismissModalsInFrame(child);
+      }
+
+      // Check ALL child frames first (Harel renders client-view products inside a cross-origin iframe).
+      // Prioritizing digital.harel / client-view frames avoids missing tiles when mainFrame URL also contains "client-view".
+      const orderedChildFrames = [
+        ...childFrames.filter(f => /client-view|digital\.harel|harel-group/i.test(f.url())),
+        ...childFrames.filter(f => !/client-view|digital\.harel|harel-group/i.test(f.url())),
+      ];
+
+      for (const frame of orderedChildFrames) {
         const hits = await extractTilesFromFrame(frame);
         if (hits.length > 0) {
           return dedupHarelTiles(hits);
         }
       }
 
-      // Also inspect main document in case Harel renders tiles outside the iframe.
-      const mainHits = await extractTilesFromFrame(this.page.mainFrame());
+      // Fallback: inspect main document in case Harel renders tiles outside the iframe.
+      const mainHits = await extractTilesFromFrame(mainFrame);
       if (mainHits.length > 0) {
         return dedupHarelTiles(mainHits);
       }
@@ -353,6 +497,36 @@ export default class HarelScraper extends BaseScraperWithBrowser<ScraperSpecific
     }
 
     return [];
+  }
+
+  private async logEmptyProductsDiagnostics(apiTrace: string[]): Promise<void> {
+    try {
+      const pagePath = sanitizeUrlForLog(this.page.url());
+      const frameSummaries: string[] = [];
+      for (const f of this.page.frames()) {
+        const isMain = f === this.page.mainFrame();
+        const url = sanitizeUrlForLog(f.url());
+        const stats = await f
+          .evaluate(() => {
+            const text = (document.body?.innerText || '').trim();
+            return {
+              textLen: text.length,
+              hasShekel: text.includes('₪'),
+              iframes: document.querySelectorAll('iframe').length,
+            };
+          })
+          .catch(() => ({ textLen: -1, hasShekel: false, iframes: -1 }));
+        frameSummaries.push(
+          `${isMain ? 'main' : 'child'}:${url}(len=${stats.textLen},shekel=${stats.hasShekel},iframes=${stats.iframes})`,
+        );
+      }
+      const recentApis = apiTrace.slice(-15).join(', ');
+      process.stderr.write(
+        `[harel] no balances extracted; page=${pagePath}; frames=[${frameSummaries.join(' | ')}]; apis=[${recentApis}]\n`,
+      );
+    } catch {
+      // Best-effort diagnostics only.
+    }
   }
 
   private async openLoginForm(): Promise<void> {
@@ -605,55 +779,126 @@ export default class HarelScraper extends BaseScraperWithBrowser<ScraperSpecific
 
     debug('Awaiting SMS OTP code from otpCodeRetriever');
     const otpCode = await credentials.otpCodeRetriever();
-    await this.enterOtpCode((otpCode || '').trim());
 
-    debug('Waiting for Harel login completion after OTP submission');
-    await delay(5000);
-
-    // Check for explicit invalid OTP message before navigating to client-view.
-    const invalidOtp = await this.page
-      .evaluate(() => {
-        const text = document.body?.innerText || '';
-        return /הקוד שהוקלד אינו תקין|קוד אימות שגוי|קוד שגוי/.test(text);
-      })
-      .catch(() => false);
-
-    if (invalidOtp) {
-      this.emitProgress(ScraperProgressTypes.LoginFailed);
-      return {
-        success: false,
-        errorType: ScraperErrorTypes.InvalidPassword,
-        errorMessage: 'Harel rejected the SMS verification code',
-      };
-    }
-
-    debug('Navigating to Harel client-view products page');
-    await this.page.goto(PRODUCTS_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
-    await delay(3000);
-
-    if (/login/i.test(this.page.url())) {
-      this.emitProgress(ScraperProgressTypes.LoginFailed);
-      return {
-        success: false,
-        errorType: ScraperErrorTypes.InvalidPassword,
-        errorMessage: 'Harel did not complete sign-in after SMS verification',
-      };
-    }
-
-    const accounts = await this.readClientViewAccounts(60_000);
-    if (accounts.length === 0) {
-      this.emitProgress(ScraperProgressTypes.LoginFailed);
-      return createGenericError('Signed in to Harel, but no pension or Keren Hishtalmut balances were found');
-    }
-
-    this.prefetchedAccounts = accounts;
-    const persistentOtpToken = await this.capturePersistentState();
-    this.emitProgress(ScraperProgressTypes.LoginSuccess);
-
-    return {
-      success: true,
-      ...(persistentOtpToken ? { persistentOtpToken } : {}),
+    // Observe SCValidateOTP response and API traffic (URL path + HTTP status only; zero PII).
+    const otpState: {
+      result: { status?: number; userInputError?: string; processError?: string } | null;
+    } = { result: null };
+    const apiTrace: string[] = [];
+    const onResponse = (res: HTTPResponse): void => {
+      const url = res.url();
+      const status = res.status();
+      if (/digital\.harel|webapi|client-view/i.test(url)) {
+        apiTrace.push(`${status}:${sanitizeUrlForLog(url)}`);
+        if (apiTrace.length > 40) {
+          apiTrace.shift();
+        }
+      }
+      if (/PostAuthenticate\/SCValidateOTP/i.test(url)) {
+        void res
+          .json()
+          .then(raw => {
+            const json = raw as {
+              Status?: number;
+              Details?: { UserInputError?: string; ProcessError?: string };
+            };
+            otpState.result = {
+              status: json?.Status,
+              userInputError: json?.Details?.UserInputError,
+              processError: json?.Details?.ProcessError,
+            };
+          })
+          .catch(() => {
+            // Non-JSON or already consumed.
+          });
+      }
     };
+    this.page.on('response', onResponse);
+
+    try {
+      await this.enterOtpCode((otpCode || '').trim());
+
+      debug('Waiting for Harel SCValidateOTP and post-login redirect');
+      const authDeadline = Date.now() + 20_000;
+      while (Date.now() < authDeadline) {
+        if (otpState.result && otpState.result.status !== undefined && otpState.result.status !== 0) {
+          break;
+        }
+        if (!/login/i.test(this.page.url())) {
+          break;
+        }
+        await delay(500);
+      }
+
+      if (otpState.result?.userInputError === 'OTPInvalid') {
+        this.emitProgress(ScraperProgressTypes.LoginFailed);
+        return {
+          success: false,
+          errorType: ScraperErrorTypes.InvalidPassword,
+          errorMessage: 'Harel rejected the SMS verification code',
+        };
+      }
+      if (otpState.result?.processError === 'UserIsBlocked') {
+        this.emitProgress(ScraperProgressTypes.LoginFailed);
+        return {
+          success: false,
+          errorType: ScraperErrorTypes.AccountBlocked,
+          errorMessage: 'Harel temporarily blocked login after repeated attempts',
+        };
+      }
+
+      // Check for explicit invalid OTP message in DOM as fallback.
+      const invalidOtp = await this.page
+        .evaluate(() => {
+          const text = document.body?.innerText || '';
+          return /הקוד שהוקלד אינו תקין|קוד אימות שגוי|קוד שגוי/.test(text);
+        })
+        .catch(() => false);
+
+      if (invalidOtp) {
+        this.emitProgress(ScraperProgressTypes.LoginFailed);
+        return {
+          success: false,
+          errorType: ScraperErrorTypes.InvalidPassword,
+          errorMessage: 'Harel rejected the SMS verification code',
+        };
+      }
+
+      // Let FedAuth / post-login redirect finish settling before opening client-view.
+      await delay(2500);
+      if (!/client-view\.aspx/i.test(this.page.url())) {
+        debug('Navigating to Harel client-view products page');
+        await this.page.goto(PRODUCTS_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+        await delay(3000);
+      }
+
+      if (/login/i.test(this.page.url())) {
+        this.emitProgress(ScraperProgressTypes.LoginFailed);
+        return {
+          success: false,
+          errorType: ScraperErrorTypes.InvalidPassword,
+          errorMessage: 'Harel did not complete sign-in after SMS verification',
+        };
+      }
+
+      const accounts = await this.readClientViewAccounts(65_000);
+      if (accounts.length === 0) {
+        await this.logEmptyProductsDiagnostics(apiTrace);
+        this.emitProgress(ScraperProgressTypes.LoginFailed);
+        return createGenericError('Signed in to Harel, but no pension or Keren Hishtalmut balances were found');
+      }
+
+      this.prefetchedAccounts = accounts;
+      const persistentOtpToken = await this.capturePersistentState();
+      this.emitProgress(ScraperProgressTypes.LoginSuccess);
+
+      return {
+        success: true,
+        ...(persistentOtpToken ? { persistentOtpToken } : {}),
+      };
+    } finally {
+      this.page.off('response', onResponse);
+    }
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await

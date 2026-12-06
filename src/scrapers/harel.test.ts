@@ -5,6 +5,7 @@ import HarelScraper, {
   decodeHarelPersistentState,
   dedupHarelTiles,
   encodeHarelPersistentState,
+  extractAmountFromHarelTileText,
   normalizeHarelId,
   normalizeHarelPhone,
 } from './harel';
@@ -101,5 +102,14 @@ describe('Harel scraper', () => {
         txns: [],
       },
     ]);
+  });
+
+  test('prefers shekel-tagged balances over policy numbers and ignores dates', () => {
+    expect(extractAmountFromHarelTileText('קרן פנסיה פוליסה 12345678 נכון ל-06.12.2026 צבירה ₪ 250,400.50')).toBe(
+      250400.5,
+    );
+    expect(extractAmountFromHarelTileText('קרן השתלמות 95,200 ₪ פוליסה 87654321')).toBe(95200);
+    expect(extractAmountFromHarelTileText('קרן פנסיה 123,456.78')).toBe(123456.78);
+    expect(extractAmountFromHarelTileText('פוליסה 12345678 מתאריך 06.12.2026')).toBeNull();
   });
 });
