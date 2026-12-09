@@ -13,6 +13,7 @@ import IsracardScraper from './isracard';
 import LeumiScraper from './leumi/leumi';
 import MassadScraper from './massad';
 import MaxScraper from './max';
+import MaxApiScraper from './max-api';
 import MercantileScraper from './mercantile';
 import MizrahiScraper from './mizrahi';
 import OneZeroScraper from './one-zero';
@@ -42,7 +43,7 @@ export default function createScraper(options: ScraperOptions): Scraper<ScraperC
     case CompanyTypes.visaCal:
       return new VisaCalScraper(options);
     case CompanyTypes.max:
-      return new MaxScraper(options);
+      return options.optInFeatures?.includes('max:useMobileApi') ? new MaxApiScraper(options) : new MaxScraper(options);
     case CompanyTypes.isracard:
       return new IsracardScraper(options);
     case CompanyTypes.amex:

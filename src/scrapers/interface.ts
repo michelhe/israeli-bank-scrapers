@@ -6,8 +6,18 @@ import { type ErrorResult, type ScraperErrorTypes } from './errors';
 // TODO: Remove this type when the scraper 'factory' will return concrete scraper types
 // Instead of a generic interface (which in turn uses this type)
 export type ScraperCredentials =
-  | { userCode: string; password: string }
-  | { username: string; password: string }
+  | {
+      userCode: string;
+      password: string;
+      otpCodeRetriever?: () => Promise<string>;
+      otpLongTermToken?: string;
+    }
+  | {
+      username: string;
+      password: string;
+      otpCodeRetriever?: () => Promise<string>;
+      otpLongTermToken?: string;
+    }
   | { id: string; password: string }
   | { id: string; password: string; num: string }
   | { id: string; password: string; card6Digits: string }
@@ -42,7 +52,8 @@ export type OptInFeatures =
   | 'isracard-amex:skipAdditionalTransactionInformation'
   | 'mizrahi:pendingIfNoIdentifier'
   | 'mizrahi:pendingIfHasGenericDescription'
-  | 'mizrahi:pendingIfTodayTransaction';
+  | 'mizrahi:pendingIfTodayTransaction'
+  | 'max:useMobileApi';
 
 export interface FutureDebit {
   amount: number;
